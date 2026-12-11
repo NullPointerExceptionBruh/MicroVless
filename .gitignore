@@ -1,0 +1,8 @@
+# Local session notes / test keys — never publish
+/AGENTS.MD
+
+# PlatformIO / Arduino build artifacts
+.pio/
+*.elf
+*.bin
+*.tar.gz

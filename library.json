@@ -1,0 +1,25 @@
+{
+  "$schema": "https://raw.githubusercontent.com/platformio/platformio-core/develop/platformio/assets/schema/library.json",
+  "name": "MicroVless",
+  "version": "0.1.0",
+  "description": "Lightweight VLESS client for ESP32: parse vless:// links and fetch HTTP/HTTPS through a VLESS tunnel. Transports: raw TCP, WebSocket, TLS and REALITY (with XTLS Vision).",
+  "keywords": ["vless", "proxy", "esp32", "reality", "websocket", "tls", "xtls", "vision", "xray"],
+  "homepage": "https://github.com/NullPointerExceptionBruh/MicroVless",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/NullPointerExceptionBruh/MicroVless.git"
+  },
+  "authors": [
+    {
+      "name": "NullPointerExceptionBruh",
+      "maintainer": true
+    }
+  ],
+  "license": "MIT",
+  "frameworks": ["arduino"],
+  "platforms": ["espressif32"],
+  "headers": ["MicroVless.h"],
+  "export": {
+    "exclude": ["AGENTS.MD"]
+  }
+}

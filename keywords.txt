@@ -1,0 +1,25 @@
+#######################################
+# Syntax Coloring Map For MicroVless
+#######################################
+
+#######################################
+# Datatypes (KEYWORD1)
+#######################################
+
+VlessClient	KEYWORD1
+VlessConfig	KEYWORD1
+
+#######################################
+# Methods and Functions (KEYWORD2)
+#######################################
+
+begin	KEYWORD2
+end	KEYWORD2
+connectTarget	KEYWORD2
+httpGet	KEYWORD2
+httpsGet	KEYWORD2
+readAll	KEYWORD2
+lastError	KEYWORD2
+parse	KEYWORD2
+uuidBytes	KEYWORD2
+describe	KEYWORD2
