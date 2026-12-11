@@ -131,7 +131,7 @@ See `examples/BasicGet` and `examples/RealityGet`.
 
 - **Arduino IDE**: copy the folder to `~/Arduino/libraries/MicroVless`,
   pick an ESP32 board. Dependencies: only `WiFi` (bundled with the core).
-- **PlatformIO**: `lib_deps = NullPointerExceptionBruh/MicroVless` (it is
+- **PlatformIO**: `lib_deps = nullpointerexceptionbruh/MicroVless` (it is
   also findable in the Registry by the plain name `MicroVless`). For REALITY add
   `-DARDUINO_LOOP_STACK_SIZE=32768` to `build_flags` (on ESP32‑S3 with native
   USB also `-DARDUINO_USB_CDC_ON_BOOT=1`).

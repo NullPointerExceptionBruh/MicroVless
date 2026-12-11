@@ -132,7 +132,7 @@ vless.realityVerified();
 
 - **Arduino IDE**: положить папку в `~/Arduino/libraries/MicroVless`, выбрать
   плату ESP32. Зависимости — только `WiFi` (входит в ядро).
-- **PlatformIO**: `lib_deps = NullPointerExceptionBruh/MicroVless` (в Registry
+- **PlatformIO**: `lib_deps = nullpointerexceptionbruh/MicroVless` (в Registry
   она также находится по короткому имени `MicroVless`). Для REALITY добавить
   `-DARDUINO_LOOP_STACK_SIZE=32768` в `build_flags` (на ESP32‑S3 с native USB
   также `-DARDUINO_USB_CDC_ON_BOOT=1`).
