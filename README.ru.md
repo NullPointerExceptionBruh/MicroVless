@@ -64,6 +64,7 @@ void setup() {
 | `ws` | `tls` | — | ✅ tested |
 | `tcp` | `reality` | — | ✅ tested |
 | `tcp` | `reality` | `xtls-rprx-vision` | ✅ tested |
+| `tcp` | `tls` | `xtls-rprx-vision` | ✅ tested (свой стек TLS 1.3, см. ниже) |
 | `xhttp`, `grpc` | любые | любые | ❌ не реализовано |
 | любые | любые | UDP-команда (`0x02`) | ❌ только TCP |
 
@@ -86,6 +87,19 @@ ML‑KEM‑768 в `src/mlkem/`) плюс обычный X25519. Это **не** 
   Unix-время, серверы с `maxTimeDiff` отклоняют устаревшие/будущие метки.
   `VlessClient::syncTime()` делает это за вас.
 
+### TLS + Vision (`security=tls` + `flow=xtls-rprx-vision`)
+
+Серверы Xray для Vision требуют, чтобы *внешний* TLS был версии 1.3.
+Пребилды `WiFiClientSecure` в Arduino‑ESP32 (и 2.x, и 3.x) собраны с
+`CONFIG_MBEDTLS_SSL_PROTO_TLS1_3=n`, то есть умеют только TLS 1.2 — такое
+соединение Vision-сервер молча обрывает после handshake. Поэтому для
+`security=tls` + `flow` (без WebSocket) библиотека маршрутизирует трафик
+через свой стек TLS 1.3 в plain-режиме: полная проверка сертификата при
+заданном через `setCACert()` CA, иначе insecure-режим цепочки (подпись
+CertificateVerify проверяется всегда). Этот режим также требует стек
+задачи ≥ 32 КБ. Проверено на локальном Xray и на боевом `tls+vision`
+сервере (HTTP и HTTPS через туннель).
+
 ## Платы
 
 Библиотека зависит только от ядра Arduino‑ESP32 (WiFi + mbedTLS), поэтому
@@ -101,7 +115,7 @@ ML‑KEM‑768 в `src/mlkem/`) плюс обычный X25519. Это **не** 
   M5Stack Atom/CoreS3, Arduino Nano ESP32 и т.п.
 - **Нужно**: flash ≥ 4 МБ (прошивка с REALITY ≈ 880 КБ; модулям с 2 МБ нужна
   партиция приложения ≥ 1.5 МБ), ~140 КБ свободной кучи под буферы REALITY
-  (аллоцируются лениво, только для REALITY), стек 32 КБ для REALITY.
+  (аллоцируются лениво, только для REALITY), стек 32 КБ для REALITY / tls+vision.
   На classic ESP32 без PSRAM куча может быть впритык — надёжнее платы
   с PSRAM или ESP32‑S3.
 - **ESP32‑C6**: нужен Arduino‑ESP32 3.x (2.0.17 его не поддерживает).

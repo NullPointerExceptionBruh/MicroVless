@@ -71,6 +71,7 @@ class VlessClient {
   bool _useWs = false;
   bool _useReality = false;
   bool _useVision = false;  // Vision-фреймы нужны только при flow=xtls-rprx-vision
+  bool _useTls13Stack = false;  // plain TLS 1.3 своим стеком (tls+vision)
   RealityTls _reality;
 
   // XTLS Vision: состояние фреймов в uplink/downlink.
@@ -79,6 +80,7 @@ class VlessClient {
   bool _visionRaw = false;  // после PaddingEnd/Direct данные идут без фреймов
   bool _visionInBlock = false;  // заголовок текущего блока уже прочитан
   bool _visionFirst = true;
+  bool _visionSentRaw = false;  // первый блок ушёл (PaddingEnd) — дальше без фреймов
   bool _visionNeedUuid = true;
   int32_t _visionContent = -1;
   int32_t _visionPadding = -1;
@@ -107,6 +109,9 @@ class VlessClient {
 
   size_t tunnelWrite(const uint8_t* data, size_t len);
   int tunnelRead(uint8_t* data, size_t len, uint32_t timeoutMs);
+  // Транспорт под Vision: REALITY-писатель либо сырой сокет (TLS/TCP).
+  size_t transportWrite(const uint8_t* data, size_t len);
+  int transportReadSome(uint8_t* data, size_t len, uint32_t timeoutMs);
   int rawReadSome(uint8_t* data, size_t len, uint32_t timeoutMs);
   int rawReadExact(uint8_t* data, size_t len, uint32_t timeoutMs);
 

@@ -208,12 +208,14 @@ void VlessClient::end() {
   _wsMasked = false;
   _wsMaskPos = 0;
   _useReality = false;
+  _useTls13Stack = false;
   _useVision = false;
   _visionHeaderSent = false;
   _visionRespHeaderDone = false;
   _visionRaw = false;
   _visionInBlock = false;
   _visionFirst = true;
+  _visionSentRaw = false;
   _visionNeedUuid = true;
   _visionContent = -1;
   _visionPadding = -1;
@@ -261,6 +263,36 @@ bool VlessClient::begin(const VlessConfig& cfg) {
     return true;
   }
 
+  // security=tls + flow (Vision) без WebSocket: Xray для Vision требует
+  // внешний TLS именно 1.3, а WiFiClientSecure в пребилдах Arduino-ESP32
+  // собран без TLS 1.3 (CONFIG_MBEDTLS_SSL_PROTO_TLS1_3=n на обоих ядрах).
+  // Поэтому такой конфиг идёт через наш TLS 1.3-стек (plain-режим RealityTls).
+  if (_useTls && !_useWs && cfg.flow.length() > 0) {
+    _tcp.setTimeout(10000);
+    if (_tcp.connect(cfg.host.c_str(), cfg.port) != 1) {
+      _lastError = "TCP connect failed";
+      return false;
+    }
+    String sni = cfg.sni.length() ? cfg.sni : cfg.host;
+    // CA — только явно заданный через setCACert(); без него и с
+    // skip-cert-verify=false бандла PEM у стека нет (как draft-поведение
+    // библиотеки — insecure, но подпись CertificateVerify проверяется).
+    const char* ca = _caCert.length() ? _caCert.c_str() : nullptr;
+#ifdef MICROVLESS_DEBUG_REALITY
+    Serial.printf("TLS13 remoteIP=%s\n", _tcp.remoteIP().toString().c_str());
+#endif
+    if (!_reality.handshakePlain(sni, ca)) {
+      _lastError = "TLS1.3: " + _reality.lastError();
+      end();
+      return false;
+    }
+    _useTls13Stack = true;
+    _useVision = true;
+    _raw = &_tcp;
+    _connected = true;
+    return true;
+  }
+
   if (_useTls) {
     _tls.setTimeout(10000);
     // Явно заданный CA имеет приоритет над cfg.skipCertVerify.
@@ -303,6 +335,11 @@ bool VlessClient::begin(const VlessConfig& cfg) {
     end();
     return false;
   }
+
+  // XTLS Vision поверх обычного TLS (security=tls + flow): сервер ждёт
+  // те же фреймы, что и поверх REALITY. С WebSocket Vision не комбинируется
+  // (Xray поддерживает XTLS только напрямую поверх TLS/REALITY).
+  _useVision = _useTls && !_useWs && (cfg.flow.length() > 0);
 
   _connected = true;
   return true;
@@ -498,19 +535,30 @@ bool VlessClient::wsNextFrame(uint32_t timeoutMs) {
 
 // ---------------------------------------------------------------- tunnel I/O
 
+size_t VlessClient::transportWrite(const uint8_t* data, size_t len) {
+  if (_useReality || _useTls13Stack) return _reality.write(data, len);
+  if (_raw == nullptr) return 0;
+  return _raw->write(data, len);
+}
+
+int VlessClient::transportReadSome(uint8_t* data, size_t len, uint32_t timeoutMs) {
+  if (_useReality || _useTls13Stack) return _reality.read(data, len, timeoutMs);
+  return rawReadSome(data, len, timeoutMs);
+}
+
 size_t VlessClient::tunnelWrite(const uint8_t* data, size_t len) {
   if (!_connected || _raw == nullptr) return 0;
-  if (_useReality) {
-    if (!_useVision) return _reality.write(data, len);
+  if (_useVision) {
     // VLESS request header сервер читает ДО VisionReader — он идёт сырым,
     // фреймится только тело (как в Xray outbound: EncodeRequestHeader мимо
     // VisionWriter). Первый tunnelWrite после begin — это заголовок.
     if (!_visionHeaderSent) {
       _visionHeaderSent = true;
-      return _reality.write(data, len);
+      return transportWrite(data, len);
     }
     return visionWrite(data, len);
   }
+  if (_useReality || _useTls13Stack) return _reality.write(data, len);
   if (!_useWs) return _raw->write(data, len);
 
   size_t sent = 0;
@@ -528,10 +576,8 @@ int VlessClient::tunnelRead(uint8_t* data, size_t len, uint32_t timeoutMs) {
   if (!_connected || _raw == nullptr || len == 0) return -1;
   if (timeoutMs == 0) timeoutMs = 1;
 
-  if (_useReality) {
-    return _useVision ? visionRead(data, len, timeoutMs)
-                      : _reality.read(data, len, timeoutMs);
-  }
+  if (_useVision) return visionRead(data, len, timeoutMs);
+  if (_useReality || _useTls13Stack) return _reality.read(data, len, timeoutMs);
   if (!_useWs) return rawReadSome(data, len, timeoutMs);
 
   size_t got = 0;
@@ -576,6 +622,17 @@ size_t VlessClient::visionWrite(const uint8_t* data, size_t len) {
 
   size_t sent = 0;
   while (sent < len) {
+    // После первого PaddingEnd-блока серверный VisionReader выходит из
+    // padding-режима и ждёт сырые байты. Фреймить дальше нельзя: для
+    // обычного HTTP это не проявлялось (один write), а inner-TLS
+    // (httpsGet) ломало при втором bioSend (CCS/Finished с лишними
+    // UUID+заголовками попадали целевому TLS-серверу как есть).
+    if (_visionSentRaw) {
+      size_t w = transportWrite(data + sent, len - sent);
+      if (w == 0) break;
+      sent += w;
+      continue;
+    }
     size_t chunk = len - sent;
     if (chunk > 14000) chunk = 14000;
     uint32_t padding = _visionFirst
@@ -605,10 +662,11 @@ size_t VlessClient::visionWrite(const uint8_t* data, size_t len) {
                     (unsigned)chunk);
     }
 #endif
-    size_t written = _reality.write(frame, n);
+    size_t written = transportWrite(frame, n);
     if (written != n) break;
     sent += chunk;
     _visionFirst = false;
+    _visionSentRaw = true;
   }
   return sent;
 }
@@ -623,7 +681,7 @@ int VlessClient::visionReadSome(uint8_t* data, size_t len, uint32_t timeoutMs) {
     _pushbackPos = 0;
   }
   if (got < len) {
-    int n = _reality.read(data + got, len - got, timeoutMs);
+    int n = transportReadSome(data + got, len - got, timeoutMs);
     if (n > 0) got += static_cast<size_t>(n);
     else if (n < 0 && got == 0) return -1;
   }

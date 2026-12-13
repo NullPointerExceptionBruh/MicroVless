@@ -6,6 +6,7 @@
 
 #include "mbedtls/hkdf.h"
 #include "mbedtls/sha256.h"
+#include "mbedtls/version.h"
 
 namespace {
 
@@ -229,10 +230,43 @@ bool realityCertKeys(const uint8_t* der, size_t derLen,
   return true;
 }
 
+// Полный DER subjectPublicKeyInfo из сертификата (для mbedtls_pk_parse_public_key,
+// который ждёт именно SPKI, а не сертификат целиком). Навигация по TBS —
+// та же, что в realityCertKeys выше.
+bool certSpki(const uint8_t* der, size_t derLen, const uint8_t** spki,
+              size_t* spkiLen) {
+  const uint8_t* p = der;
+  const uint8_t* end = der + derLen;
+  DerTlv cert;
+  if (!derRead(p, end, cert) || cert.tag != 0x30) return false;
+  const uint8_t* cp = cert.value;
+  const uint8_t* cend = cert.value + cert.len;
+  DerTlv tbs;
+  if (!derRead(cp, cend, tbs) || tbs.tag != 0x30) return false;
+
+  const uint8_t* tp = tbs.value;
+  const uint8_t* tend = tbs.value + tbs.len;
+  DerTlv tlv;
+  if (!derRead(tp, tend, tlv)) return false;
+  if (tlv.tag == 0xA0) {  // explicit version
+    if (!derRead(tp, tend, tlv)) return false;
+  }
+  if (tlv.tag != 0x02) return false;  // serialNumber
+  for (int i = 0; i < 4; ++i) {       // signature, issuer, validity, subject
+    if (!derRead(tp, tend, tlv)) return false;
+  }
+  const uint8_t* spkiStart = tp;
+  if (!derRead(tp, tend, tlv) || tlv.tag != 0x30) return false;
+  *spki = spkiStart;
+  *spkiLen = static_cast<size_t>(tlv.value - spkiStart) + tlv.len;
+  return true;
+}
+
 }  // namespace
 
 RealityTls::RealityTls(Client& tcp) : _tcp(tcp) {
   mbedtls_gcm_init(&_gcm);
+  mbedtls_pk_init(&_leafPk);
   // Буферы аллоцируются лениво в ensureBuffers() при первом REALITY-handshake:
   // клиентам без REALITY 131 КБ кучи не нужны.
 }
@@ -252,6 +286,7 @@ bool RealityTls::ensureBuffers() {
 
 RealityTls::~RealityTls() {
   if (_gcmReady) mbedtls_gcm_free(&_gcm);
+  if (_leafPkReady) mbedtls_pk_free(&_leafPk);
   free(_txRec);
   free(_recPayload);
   free(_scratch);
@@ -269,6 +304,12 @@ void RealityTls::resetState() {
   _writeSeq = 0;
   _usingAppKeys = false;
   _verified = false;
+  _sawCertVerify = false;
+  if (_leafPkReady) {
+    mbedtls_pk_free(&_leafPk);
+    mbedtls_pk_init(&_leafPk);
+    _leafPkReady = false;
+  }
   _rxLen = 0;
   _rxPos = 0;
   _msgLen = 0;
@@ -296,6 +337,156 @@ void RealityTls::transcriptAdd(const uint8_t* data, size_t len) {
 
 void RealityTls::transcriptHash(uint8_t out[kHashLen]) const {
   mbedtls_sha256(_transcript, _transcriptLen, out, 0);
+}
+
+bool RealityTls::transcriptHashAlg(mbedtls_md_type_t mdType, uint8_t* out,
+                                   size_t outLen) const {
+  const mbedtls_md_info_t* info = mbedtls_md_info_from_type(mdType);
+  if (info == nullptr || mbedtls_md_get_size(info) != outLen) return false;
+  return mbedtls_md(info, _transcript, _transcriptLen, out) == 0;
+}
+
+// Обычный TLS 1.3: разбор Certificate (<1>context + <3>list + entries),
+// публичный ключ листа — в _leafPk (для CertificateVerify), цепочка
+// проверяется по CA, если он задан; без CA — insecure (как setInsecure()).
+bool RealityTls::plainVerifyCertificate(const uint8_t* body, size_t len,
+                                        const String& sni, const char* caPem) {
+  if (len < 4 || body[0] != 0) return fail("bad Certificate message");
+  size_t listLen = (static_cast<size_t>(body[1]) << 16) |
+                   (static_cast<size_t>(body[2]) << 8) | body[3];
+  size_t listEnd = 4 + listLen;
+  if (listEnd > len) return fail("bad Certificate list length");
+
+  const bool checkChain = (caPem != nullptr && caPem[0] != '\0');
+  mbedtls_x509_crt chain;
+  mbedtls_x509_crt_init(&chain);
+  bool haveLeaf = false;
+  bool bad = false;
+  size_t off = 4;
+  while (off + 3 <= listEnd) {
+    size_t certLen = (static_cast<size_t>(body[off]) << 16) |
+                     (static_cast<size_t>(body[off + 1]) << 8) | body[off + 2];
+    const uint8_t* der = body + off + 3;
+    if (off + 3 + certLen + 2 > listEnd) {
+      bad = true;
+      break;
+    }
+    size_t extLen = (static_cast<size_t>(der[certLen]) << 8) | der[certLen + 1];
+    if (off + 3 + certLen + 2 + extLen > listEnd) {
+      bad = true;
+      break;
+    }
+    if (!haveLeaf) {
+      haveLeaf = true;
+      // mbedtls_pk_parse_public_key ждёт SPKI, а не весь сертификат.
+      const uint8_t* spki = nullptr;
+      size_t spkiLen = 0;
+      if (!certSpki(der, certLen, &spki, &spkiLen) ||
+          mbedtls_pk_parse_public_key(&_leafPk, spki, spkiLen) != 0) {
+        mbedtls_x509_crt_free(&chain);
+        return fail("leaf public key parse failed");
+      }
+      _leafPkReady = true;
+    }
+    if (checkChain &&
+        mbedtls_x509_crt_parse_der(&chain, der, certLen) != 0) {
+      bad = true;
+      break;
+    }
+    off += 3 + certLen + 2 + extLen;
+  }
+  if (bad || !haveLeaf || off != listEnd) {
+    mbedtls_x509_crt_free(&chain);
+    return fail("bad Certificate entries");
+  }
+
+  if (checkChain) {
+    mbedtls_x509_crt ca;
+    mbedtls_x509_crt_init(&ca);
+    int r = mbedtls_x509_crt_parse(&ca, reinterpret_cast<const unsigned char*>(caPem),
+                                   strlen(caPem) + 1);
+    if (r != 0) {
+      mbedtls_x509_crt_free(&ca);
+      mbedtls_x509_crt_free(&chain);
+      return fail("CA parse failed", r);
+    }
+    uint32_t flags = 0;
+    r = mbedtls_x509_crt_verify(&chain, &ca, nullptr, sni.c_str(), &flags,
+                                nullptr, nullptr);
+    mbedtls_x509_crt_free(&ca);
+    mbedtls_x509_crt_free(&chain);
+    if (r != 0 || flags != 0) {
+      return fail("certificate verify failed", flags != 0 ? static_cast<int>(flags) : r);
+    }
+  } else {
+    mbedtls_x509_crt_free(&chain);
+  }
+  _verified = true;
+  return true;
+}
+
+// Подпись CertificateVerify ключом листа по TLS 1.3:
+// 64 пробела + "TLS 1.3, server CertificateVerify" + 0x00 + Hash(транскрипт),
+// для Ed25519 — чистая подпись по всему контексту (без предхэша).
+bool RealityTls::verifyCertVerify(const uint8_t* body, size_t len) {
+  if (!_leafPkReady) return fail("CertificateVerify without leaf key");
+  if (len < 4) return fail("bad CertificateVerify");
+  uint16_t scheme = static_cast<uint16_t>((body[0] << 8) | body[1]);
+  size_t sigLen = (static_cast<size_t>(body[2]) << 8) | body[3];
+  if (4 + sigLen > len) return fail("bad CertificateVerify signature length");
+  const uint8_t* sig = body + 4;
+
+  static const char label[] = "TLS 1.3, server CertificateVerify";  // 33 байта
+  uint8_t ctx[64 + 33 + 1 + 64];
+  memset(ctx, 0x20, 64);
+  memcpy(ctx + 64, label, 33);
+  ctx[64 + 33] = 0;
+  size_t ctxLen = 64 + 33 + 1;
+
+  if (scheme == 0x0807) {  // ed25519
+    int r = mbedtls_pk_verify(&_leafPk, MBEDTLS_MD_NONE, ctx, ctxLen, sig, sigLen);
+    return r == 0 ? true : fail("CertificateVerify signature failed", r);
+  }
+
+  mbedtls_md_type_t md = MBEDTLS_MD_NONE;
+  bool pss = false;
+  switch (scheme) {
+    case 0x0403: md = MBEDTLS_MD_SHA256; break;  // ecdsa_secp256r1_sha256
+    case 0x0503: md = MBEDTLS_MD_SHA384; break;  // ecdsa_secp384r1_sha384
+    case 0x0603: md = MBEDTLS_MD_SHA512; break;  // ecdsa_secp521r1_sha512
+    case 0x0804: md = MBEDTLS_MD_SHA256; pss = true; break;  // rsa_pss_rsae_sha256
+    case 0x0805: md = MBEDTLS_MD_SHA384; pss = true; break;  // rsa_pss_rsae_sha384
+    case 0x0806: md = MBEDTLS_MD_SHA512; pss = true; break;  // rsa_pss_rsae_sha512
+    default: return fail("unsupported CertificateVerify scheme", scheme);
+  }
+  uint8_t hash[64];
+  size_t hlen = mbedtls_md_get_size(mbedtls_md_info_from_type(md));
+  if (hlen > sizeof(hash) || !transcriptHashAlg(md, hash, hlen)) {
+    return fail("CertificateVerify transcript hash failed");
+  }
+  memcpy(ctx + ctxLen, hash, hlen);
+  ctxLen += hlen;
+
+  // pk_verify ждёт хэш ПОДПИСЫВАЕМОГО сообщения, а сообщение — это весь
+  // контекст (префикс + Hash(транскрипт)), не сам транскрипт-хэш.
+  uint8_t digest[64];
+  size_t dlen = mbedtls_md_get_size(mbedtls_md_info_from_type(md));
+  if (mbedtls_md(mbedtls_md_info_from_type(md), ctx, ctxLen, digest) != 0) {
+    return fail("CertificateVerify context hash failed");
+  }
+
+  int r;
+  if (pss) {
+    mbedtls_pk_rsassa_pss_options opts;
+    opts.mgf1_hash_id = md;
+    // Поле называется expected_salt_len и в mbedTLS 2.28 (IDF 4.4), и в 3.x.
+    opts.expected_salt_len = -1;  // любой (реально Go ставит = длине хэша)
+    r = mbedtls_pk_verify_ext(MBEDTLS_PK_RSASSA_PSS, &opts, &_leafPk, md,
+                              digest, dlen, sig, sigLen);
+  } else {
+    r = mbedtls_pk_verify(&_leafPk, md, digest, dlen, sig, sigLen);
+  }
+  return r == 0 ? true : fail("CertificateVerify signature failed", r);
 }
 
 bool RealityTls::deriveSecret(const uint8_t* secret, const char* label,
@@ -620,12 +811,22 @@ bool RealityTls::x25519(const uint8_t priv[32], const uint8_t peer[32],
 
 bool RealityTls::handshake(const String& sni, const uint8_t pbk[32],
                            const uint8_t sid[8]) {
+  return handshakeInternal(sni, pbk, sid, nullptr);
+}
+
+bool RealityTls::handshakePlain(const String& sni, const char* caPem) {
+  return handshakeInternal(sni, nullptr, nullptr, caPem);
+}
+
+bool RealityTls::handshakeInternal(const String& sni, const uint8_t pbk[32],
+                                   const uint8_t sid[8], const char* caPem) {
   resetState();
+  _plain = (pbk == nullptr);  // plain-вызовы не передают pbk/sid
   _lastError = String();
   if (!ensureBuffers()) return fail("out of memory for TLS buffers");
   if (!_tcp.connected()) return fail("TCP not connected");
   if (sni.length() == 0) return fail("empty SNI");
-  if (pbk == nullptr || sid == nullptr) return fail("missing pbk or sid");
+  if (!_plain && sid == nullptr) return fail("missing pbk or sid");
 
   mbedtls_gcm_init(&_gcm);
   _gcmReady = true;
@@ -642,20 +843,24 @@ bool RealityTls::handshake(const String& sni, const uint8_t pbk[32],
   if (!x25519(_priv, baseU, _pub)) return fail(_xStep, _xRet);
   randomBytes(_clientRandom, 32);
 
-  // Эфемерная пара ML-KEM-768 для гибридного key_share.
-  if (PQCLEAN_MLKEM768_CLEAN_crypto_kem_keypair(_mlkemEk, _mlkemDk) != 0) {
+  // Эфемерная пара ML-KEM-768 для гибридного key_share (только REALITY:
+  // plain-серверу достаточно одного X25519, decaps вживую не проверялся).
+  if (!_plain &&
+      PQCLEAN_MLKEM768_CLEAN_crypto_kem_keypair(_mlkemEk, _mlkemDk) != 0) {
     return fail("ML-KEM keypair failed");
   }
 
   // 2. REALITY AuthKey = HKDF-SHA256(ECDH(priv, pbk), random[:20], "REALITY").
   uint8_t xShared[32];
   uint8_t* shared = xShared;
-  if (!x25519(_priv, pbk, xShared)) return fail(_xStep, _xRet);
-  // Toчно как в Xray: hkdf.Key(sha256, shared, random[:20], "REALITY", 32).
-  static const uint8_t realityInfo[] = {'R', 'E', 'A', 'L', 'I', 'T', 'Y'};
-  if (!hkdfSha256(_clientRandom, 20, xShared, 32, realityInfo,
-                  sizeof(realityInfo), _authKey, 32)) {
-    return fail("REALITY HKDF failed");
+  if (!_plain) {
+    if (!x25519(_priv, pbk, xShared)) return fail(_xStep, _xRet);
+    // Toчно как в Xray: hkdf.Key(sha256, shared, random[:20], "REALITY", 32).
+    static const uint8_t realityInfo[] = {'R', 'E', 'A', 'L', 'I', 'T', 'Y'};
+    if (!hkdfSha256(_clientRandom, 20, xShared, 32, realityInfo,
+                    sizeof(realityInfo), _authKey, 32)) {
+      return fail("REALITY HKDF failed");
+    }
   }
   // 3. ClientHello (SessionId сначала нулевой — он входит в AAD).
   uint8_t hello[2048];
@@ -665,7 +870,11 @@ bool RealityTls::handshake(const String& sni, const uint8_t pbk[32],
   memcpy(hello + n, _clientRandom, 32);
   n += 32;
   hello[n++] = 32;           // session_id length = 32 (AAD требует нулей внутри)
-  memset(hello + n, 0, 32);
+  if (_plain) {
+    randomBytes(hello + n, 32);  // обычный legacy session_id
+  } else {
+    memset(hello + n, 0, 32);
+  }
   n += 32;
   put16(hello + n, 0x0002);
   n += 2;
@@ -688,39 +897,63 @@ bool RealityTls::handshake(const String& sni, const uint8_t pbk[32],
 
   // signature_algorithms
   put16(hello + n, 0x000D); n += 2;
-  put16(hello + n, 8); n += 2;
-  put16(hello + n, 6); n += 2;
-  hello[n++] = 0x08; hello[n++] = 0x07;  // ed25519
-  hello[n++] = 0x04; hello[n++] = 0x03;  // ecdsa_secp256r1_sha256
-  hello[n++] = 0x08; hello[n++] = 0x04;  // rsa_pss_rsae_sha256
+  if (_plain) {
+    // Обычному серверу может понадобиться любая схема под его сертификат.
+    static const uint16_t schemes[] = {0x0807, 0x0403, 0x0503, 0x0603, 0x0804, 0x0805};
+    put16(hello + n, 14); n += 2;
+    put16(hello + n, 12); n += 2;
+    for (uint16_t s : schemes) { put16(hello + n, s); n += 2; }
+  } else {
+    put16(hello + n, 8); n += 2;
+    put16(hello + n, 6); n += 2;
+    hello[n++] = 0x08; hello[n++] = 0x07;  // ed25519
+    hello[n++] = 0x04; hello[n++] = 0x03;  // ecdsa_secp256r1_sha256
+    hello[n++] = 0x08; hello[n++] = 0x04;  // rsa_pss_rsae_sha256
+  }
 
-  // supported_groups: X25519MLKEM768 и X25519
+  // supported_groups: X25519MLKEM768 и X25519 (plain: только X25519)
   put16(hello + n, 0x000A); n += 2;
-  put16(hello + n, 6); n += 2;
-  put16(hello + n, 4); n += 2;
-  put16(hello + n, 0x11EC); n += 2;
-  put16(hello + n, 0x001D); n += 2;
+  if (_plain) {
+    put16(hello + n, 4); n += 2;
+    put16(hello + n, 2); n += 2;
+    put16(hello + n, 0x001D); n += 2;
+  } else {
+    put16(hello + n, 6); n += 2;
+    put16(hello + n, 4); n += 2;
+    put16(hello + n, 0x11EC); n += 2;
+    put16(hello + n, 0x001D); n += 2;
+  }
 
-  // supported_versions: TLS 1.3
+  // supported_versions: TLS 1.3 (plain: + TLS 1.2, как браузеры)
   put16(hello + n, 0x002B); n += 2;
-  put16(hello + n, 3); n += 2;
-  hello[n++] = 2;
-  hello[n++] = 0x03;
-  hello[n++] = 0x04;
+  if (_plain) {
+    put16(hello + n, 5); n += 2;
+    hello[n++] = 4;
+    hello[n++] = 0x03; hello[n++] = 0x04;
+    hello[n++] = 0x03; hello[n++] = 0x03;
+  } else {
+    put16(hello + n, 3); n += 2;
+    hello[n++] = 2;
+    hello[n++] = 0x03;
+    hello[n++] = 0x04;
+  }
 
   // key_share: сначала X25519MLKEM768 = ML-KEM ek(1184) || X25519 pub(32),
   // затем тот же X25519 pub отдельным шарингом. Первый нужен Xray >= 26.9.8
   // (иначе authentication failed), второй — dest-сайтам без ML-KEM,
   // иначе они шлют HelloRetryRequest и REALITY-сплайсинг зависает.
   const size_t hybridLen = PQCLEAN_MLKEM768_CLEAN_CRYPTO_PUBLICKEYBYTES + 32;
-  const size_t sharesLen = (hybridLen + 4) + (32 + 4);  // entry = group<2>+keyLen<2>+key
+  // entry = group<2>+keyLen<2>+key; plain: только X25519-шаринг.
+  const size_t sharesLen = _plain ? (32 + 4) : ((hybridLen + 4) + (32 + 4));
   put16(hello + n, 0x0033); n += 2;
   put16(hello + n, static_cast<uint16_t>(sharesLen + 2)); n += 2;
   put16(hello + n, static_cast<uint16_t>(sharesLen)); n += 2;
-  put16(hello + n, 0x11EC); n += 2;
-  put16(hello + n, static_cast<uint16_t>(hybridLen)); n += 2;
-  buildHybridKeyShare(hello + n);
-  n += hybridLen;
+  if (!_plain) {
+    put16(hello + n, 0x11EC); n += 2;
+    put16(hello + n, static_cast<uint16_t>(hybridLen)); n += 2;
+    buildHybridKeyShare(hello + n);
+    n += hybridLen;
+  }
   put16(hello + n, 0x001D); n += 2;
   put16(hello + n, 32); n += 2;
   memcpy(hello + n, _pub, 32);
@@ -733,11 +966,41 @@ bool RealityTls::handshake(const String& sni, const uint8_t pbk[32],
   hello[n++] = 2; memcpy(hello + n, "h2", 2); n += 2;
   hello[n++] = 8; memcpy(hello + n, "http/1.1", 8); n += 8;
 
+  if (_plain) {
+    // Дополнительные расширения в духе браузерного ClientHello: ряд
+    // терминаторов/DPI режет подозрительно короткие/бедные hello уже
+    // после handshake. Порядок и набор не претендуют на точный uTLS.
+    // ec_point_formats
+    put16(hello + n, 0x000B); n += 2;
+    put16(hello + n, 4); n += 2;
+    hello[n++] = 3;
+    hello[n++] = 0; hello[n++] = 1; hello[n++] = 2;
+    // renegotiation_info (пустое)
+    put16(hello + n, 0xFF01); n += 2;
+    put16(hello + n, 1); n += 2;
+    hello[n++] = 0;
+    // psk_key_exchange_modes: psk_dhe_ke
+    put16(hello + n, 0x002D); n += 2;
+    put16(hello + n, 2); n += 2;
+    hello[n++] = 1;
+    hello[n++] = 1;
+    // padding: добиваем ClientHello до 512 байт, как браузеры.
+    if (n + 4 < 512) {
+      size_t padLen = 512 - (n + 4);
+      put16(hello + n, 0x0015); n += 2;
+      put16(hello + n, static_cast<uint16_t>(padLen)); n += 2;
+      memset(hello + n, 0, padLen);
+      n += padLen;
+    }
+  }
+
   put16(hello + extLenPos, static_cast<uint16_t>(n - extLenPos - 2));
   hello[0] = 0x01;
   put24(hello + 1, static_cast<uint32_t>(n - 4));
 
   // 4. Метка REALITY: AES-GCM(authKey, nonce=random[20:], AAD=ClientHello с нулями).
+  // В plain-режиме метки нет: session_id уже случайный, серверу он непрозрачен.
+  if (!_plain) {
   uint8_t plainTag[16];
   plainTag[0] = 26;  // Version_x (Xray 26.x)
   plainTag[1] = 11;  // Version_y
@@ -765,13 +1028,22 @@ bool RealityTls::handshake(const String& sni, const uint8_t pbk[32],
   }
   Serial.println();
 #endif
+  }  // if (!_plain)
 
   transcriptAdd(hello, n);
 
-  // CCS после ClientHello не отправляем: REALITY-сервер может счесть его
+  // CCS после ClientHello не отправляем в REALITY: сервер может счесть его
   // данными до завершения рукопожатия и уйти в режим прозрачной передачи.
   // TLS record type handshake = 0x16 (не 0x22 — это handshake message type ClientHello).
   if (!sendRecord(0x16, 0x16, hello, n, nullptr, nullptr, false)) return false;
+  if (_plain) {
+    // Обычному TLS 1.3 (как OpenSSL) положен legacy CCS compatibility record:
+    // ряд серверов/терминаторов без него обрывает соединение после handshake.
+    static const uint8_t ccs[] = {0x14, 0x03, 0x03, 0x00, 0x01, 0x01};
+    if (_tcp.write(ccs, sizeof(ccs)) != sizeof(ccs)) {
+      return fail("CCS write failed");
+    }
+  }
 
   // 5. ServerHello и ключи рукопожатия.
   uint8_t type = 0;
@@ -849,6 +1121,9 @@ bool RealityTls::handshake(const String& sni, const uint8_t pbk[32],
       continue;
     }
     if (type == 0x0B) {  // Certificate
+      if (_plain) {
+        if (!plainVerifyCertificate(body, bodyLen, sni, caPem)) return false;
+      } else {
       // message: context<1> + list<3> + entry{cert<3> DER}
       if (bodyLen < 8 || body[0] != 0) return fail("bad Certificate message");
       const uint8_t* cert = body + 7;
@@ -873,6 +1148,12 @@ bool RealityTls::handshake(const String& sni, const uint8_t pbk[32],
         return fail("REALITY server authentication failed");
       }
       _verified = true;
+      }  // else !_plain
+    }
+    if (type == 0x0F && _plain) {  // CertificateVerify (plain TLS 1.3)
+      // Транскрипт здесь ещё без этого сообщения — как требует RFC 8446.
+      if (!verifyCertVerify(body, bodyLen)) return false;
+      _sawCertVerify = true;
     }
     if (type == 0x14) {  // Finished
       uint8_t expected[kHashLen];
@@ -887,7 +1168,11 @@ bool RealityTls::handshake(const String& sni, const uint8_t pbk[32],
     shiftHandshakeBuffer(_msgBuf, _msgLen, 4 + bodyLen);
   }
   if (!sawFinished) return fail("server Finished not received");
-  if (!_verified) return fail("REALITY certificate not authenticated");
+  if (!_verified) {
+    return fail(_plain ? "server certificate not authenticated"
+                       : "REALITY certificate not authenticated");
+  }
+  if (_plain && !_sawCertVerify) return fail("CertificateVerify not received");
 
   // 7. Свой Finished и ключи приложения.
   uint8_t verifyData[kHashLen];

@@ -64,6 +64,7 @@ Verified end-to-end on ESP32‑S3 against a local Xray 26.11.9 server
 | `ws` | `tls` | — | ✅ tested |
 | `tcp` | `reality` | — | ✅ tested |
 | `tcp` | `reality` | `xtls-rprx-vision` | ✅ tested |
+| `tcp` | `tls` | `xtls-rprx-vision` | ✅ tested (own TLS 1.3 stack, see below) |
 | `xhttp`, `grpc` | any | any | ❌ not implemented |
 | any | any | UDP command (`0x02`) | ❌ TCP only |
 
@@ -86,6 +87,19 @@ Requirements:
   and servers with `maxTimeDiff` reject stale/future tags.
   `VlessClient::syncTime()` does this for you.
 
+### TLS + Vision (`security=tls` + `flow=xtls-rprx-vision`)
+
+Xray servers require the *outer* TLS to be version 1.3 for Vision. The
+prebuilt `WiFiClientSecure` in Arduino‑ESP32 (both 2.x and 3.x) is compiled
+with `CONFIG_MBEDTLS_SSL_PROTO_TLS1_3=n`, i.e. TLS 1.2 only — such a
+connection is silently dropped by a Vision server after the handshake.
+For `security=tls` + `flow` (without WebSocket) the library therefore
+routes through its own TLS 1.3 stack in plain mode: normal certificate
+verification when a CA is set via `setCACert()`, otherwise insecure chain
+mode (the `CertificateVerify` signature is always checked). This mode also
+needs a ≥ 32 KB task stack. Verified against a local Xray server and a
+live `tls+vision` server (HTTP and HTTPS through the tunnel).
+
 ## Boards
 
 The library depends only on the Arduino‑ESP32 core (WiFi + mbedTLS), so it
@@ -101,7 +115,7 @@ works on any ESP32-family board with enough RAM/flash:
   M5Stack Atom/CoreS3, Arduino Nano ESP32, etc.
 - **Needs**: flash ≥ 4 MB (REALITY firmware ≈ 880 KB; 2 MB modules need an
   app partition ≥ 1.5 MB), ~140 KB free heap for REALITY buffers (allocated
-  lazily, only for REALITY), 32 KB stack for REALITY. On classic ESP32
+  lazily, only for REALITY), 32 KB stack for REALITY / tls+vision. On classic ESP32
   without PSRAM the heap can be tight — prefer PSRAM boards or ESP32‑S3.
 - **ESP32‑C6** needs Arduino‑ESP32 3.x (2.0.17 does not support it).
 

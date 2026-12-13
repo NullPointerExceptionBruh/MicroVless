@@ -26,6 +26,8 @@
 #include "mbedtls/ecp.h"
 #include "mbedtls/gcm.h"
 #include "mbedtls/md.h"
+#include "mbedtls/pk.h"
+#include "mbedtls/x509_crt.h"
 
 // Гибридный key_share X25519MLKEM768 требует Xray >= 26.9.8.
 #include "mlkem/api.h"
@@ -37,6 +39,14 @@ class RealityTls {
 
   // pbk — 32 байта публичного X25519-ключа сервера, sid — ShortId (до 8 байт).
   bool handshake(const String& sni, const uint8_t pbk[32], const uint8_t sid[8]);
+
+  // Обычный (не REALITY) TLS 1.3 поверх того же стека: нужен там, где
+  // WiFiClientSecure не умеет TLS 1.3 (пребилды Arduino-ESP32 всегда
+  // собираются с CONFIG_MBEDTLS_SSL_PROTO_TLS1_3=n), а серверу для
+  // flow=xtls-rprx-vision требуется именно версия 1.3.
+  // caPem == nullptr/"" — без проверки цепочки (insecure), но подпись
+  // CertificateVerify проверяется всегда.
+  bool handshakePlain(const String& sni, const char* caPem);
 
   // Прикладные данные внутри внешнего TLS (или raw-байты в direct-режиме).
   size_t write(const uint8_t* data, size_t len, uint32_t timeoutMs = 10000);
@@ -89,6 +99,10 @@ class RealityTls {
   uint64_t _writeSeq = 0;
   bool _usingAppKeys = false;
   bool _verified = false;
+  bool _plain = false;          // обычный TLS 1.3, без REALITY-метки
+  bool _sawCertVerify = false;  // для plain-режима подпись обязательна
+  mbedtls_pk_context _leafPk;   // публичный ключ листа (для CertificateVerify)
+  bool _leafPkReady = false;
 
   // Крупные буферы — в куче (malloc в конструкторе), а не BSS/стек:
   // BSS-объект на ~128 КБ не влезает в DRAM у esp32 с ядром 3.x, а на стеке
@@ -138,6 +152,13 @@ class RealityTls {
 
   void transcriptAdd(const uint8_t* data, size_t len);
   void transcriptHash(uint8_t out[32]) const;
+  bool transcriptHashAlg(mbedtls_md_type_t mdType, uint8_t* out, size_t outLen) const;
+
+  bool handshakeInternal(const String& sni, const uint8_t pbk[32],
+                         const uint8_t sid[8], const char* caPem);
+  bool plainVerifyCertificate(const uint8_t* body, size_t len,
+                              const String& sni, const char* caPem);
+  bool verifyCertVerify(const uint8_t* body, size_t len);
 
   bool deriveSecret(const uint8_t* secret, const char* label,
                     const uint8_t* ctx, size_t ctxLen, uint8_t out[32]) const;
