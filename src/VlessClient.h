@@ -56,8 +56,14 @@ class VlessClient {
 
   // Удобные методы: возвращают сырой HTTP-ответ (статус-лайн + заголовки + тело).
   String httpGet(const String& url, uint32_t timeoutMs = 10000);
+  String httpPost(const String& url, const String& body,
+                  const String& contentType = "application/x-www-form-urlencoded",
+                  uint32_t timeoutMs = 10000);
 #ifdef MICROVLESS_ENABLE_TLS
   String httpsGet(const String& url, uint32_t timeoutMs = 15000);
+  String httpsPost(const String& url, const String& body,
+                   const String& contentType = "application/x-www-form-urlencoded",
+                   uint32_t timeoutMs = 15000);
 #endif
 
  private:
@@ -124,6 +130,15 @@ class VlessClient {
 #ifdef MICROVLESS_ENABLE_TLS
   static int bioSend(void* ctx, const unsigned char* buf, size_t len);
   static int bioRecv(void* ctx, unsigned char* buf, size_t len);
+  // Для не-Vision туннелей сервер шлёт 2-байтный VLESS response header
+  // перед потоком цели; inner-TLS съедает его лениво в первом bioRecv
+  // (до отправки ClientHello сервер заголовок ещё не прислал — дедлок).
+  // Состояние между вызовами bioRecv хранится в этих полях.
+  bool consumeRespHeaderStep(uint32_t timeoutMs);
+  bool _rhDone = true;
+  uint8_t _rhBuf[2] = {0, 0};
+  size_t _rhGot = 0;
+  size_t _rhSkip = 0;
 #endif
 
   struct UrlParts {

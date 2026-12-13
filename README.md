@@ -131,6 +131,8 @@ VlessClient::syncTime();               // NTP sync (REALITY / cert dates)
 
 String r = vless.httpGet("http://example.com/");
 String s = vless.httpsGet("https://example.com/");
+String p = vless.httpPost("http://example.com/api", "a=1&b=2");
+String q = vless.httpsPost("https://example.com/api", "{\"k\":1}", "application/json");
 vless.write(data, len);                // raw tunnel stream
 int n = vless.read(buf, sizeof(buf));
 vless.end();
