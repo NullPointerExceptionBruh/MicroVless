@@ -1049,7 +1049,7 @@ bool RealityTls::handshakeInternal(const String& sni, const uint8_t pbk[32],
   uint8_t type = 0;
   uint8_t* body = _msgBody;
   size_t bodyLen = 0;
-  if (!nextHandshakeMessage(type, body, bodyLen, 30000)) return false;
+  if (!nextHandshakeMessage(type, body, bodyLen, _plain ? 8000 : 30000)) return false;
   if (type != 0x02) return fail("expected ServerHello", type);
   uint8_t serverShare[32];
   if (!parseServerHello(body, bodyLen, serverShare)) return false;
@@ -1111,7 +1111,7 @@ bool RealityTls::handshakeInternal(const String& sni, const uint8_t pbk[32],
   // 6. Зашифрованные handshake-сообщения сервера.
   bool sawFinished = false;
   for (int guard = 0; guard < 16 && !sawFinished; ++guard) {
-    if (!nextHandshakeMessage(type, body, bodyLen, 10000)) return false;
+    if (!nextHandshakeMessage(type, body, bodyLen, _plain ? 5000 : 10000)) return false;
     uint8_t header[4] = {type,
                          static_cast<uint8_t>(bodyLen >> 16),
                          static_cast<uint8_t>(bodyLen >> 8),

@@ -108,6 +108,7 @@ class VlessClient {
   void wsDrain(uint64_t len, uint32_t timeoutMs);
 
   size_t tunnelWrite(const uint8_t* data, size_t len);
+  size_t tunnelWriteLocked(const uint8_t* data, size_t len);
   int tunnelRead(uint8_t* data, size_t len, uint32_t timeoutMs);
   // Транспорт под Vision: REALITY-писатель либо сырой сокет (TLS/TCP).
   size_t transportWrite(const uint8_t* data, size_t len);

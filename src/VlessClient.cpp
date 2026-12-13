@@ -4,6 +4,9 @@
 #include <string.h>
 #include <time.h>
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+
 #ifdef MICROVLESS_ENABLE_TLS
 #include "mbedtls/ssl.h"
 #include "mbedtls/entropy.h"
@@ -547,6 +550,18 @@ int VlessClient::transportReadSome(uint8_t* data, size_t len, uint32_t timeoutMs
 }
 
 size_t VlessClient::tunnelWrite(const uint8_t* data, size_t len) {
+  // visionWrite использует общий статический буфер кадра: при нескольких
+  // задачах/клиентах записи нужно сериализовать (один туннель за раз —
+  // для релейного трафика это не узкое место).
+  static SemaphoreHandle_t s_writeMutex = nullptr;
+  if (s_writeMutex == nullptr) s_writeMutex = xSemaphoreCreateMutex();
+  if (s_writeMutex != nullptr) xSemaphoreTake(s_writeMutex, portMAX_DELAY);
+  size_t result = tunnelWriteLocked(data, len);
+  if (s_writeMutex != nullptr) xSemaphoreGive(s_writeMutex);
+  return result;
+}
+
+size_t VlessClient::tunnelWriteLocked(const uint8_t* data, size_t len) {
   if (!_connected || _raw == nullptr) return 0;
   if (_useVision) {
     // VLESS request header сервер читает ДО VisionReader — он идёт сырым,
