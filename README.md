@@ -143,6 +143,32 @@ vless.realityVerified();
 
 See `examples/BasicGet` and `examples/RealityGet`.
 
+### Switching links at runtime
+
+To use a different VLESS link (another server, or a link read at runtime
+from Serial, LittleFS, a config fetch, etc.), just call `begin()` again
+with the new link. `begin()` closes the current connection first, so an
+explicit `end()` beforehand is optional:
+
+```cpp
+vless.end();  // optional — begin() ends the current connection itself
+if (!vless.begin("vless://...")) {
+  Serial.println(vless.lastError());
+}
+```
+
+Notes:
+
+- Switching means a **new connection**: a fresh TCP/TLS or REALITY
+  handshake every time (a second or so; on flapping servers wrap the
+  `begin()` in an application-level retry). Any in-flight request is
+  aborted by the switch.
+- A CA set via `setCACert()` survives `begin()`/`end()` calls.
+- For two **simultaneously live** connections to different servers, use
+  two `VlessClient` instances — mind the heap: each REALITY / plain
+  TLS 1.3 tunnel holds ~131 KB of buffers (allocated lazily on handshake),
+  so two such tunnels may not fit on a no-PSRAM board.
+
 ## Building
 
 - **Arduino IDE**: copy the folder to `~/Arduino/libraries/MicroVless`,
