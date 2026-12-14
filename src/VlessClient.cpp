@@ -992,6 +992,52 @@ String VlessClient::httpPost(const String& url, const String& body,
   return readAll(timeoutMs);
 }
 
+String VlessClient::httpRequest(const String& method, const String& url,
+                                const String& body, const String& contentType,
+                                uint32_t timeoutMs) {
+  UrlParts u = parseUrl(url, 80);
+  if (!u.valid) {
+    _lastError = "invalid HTTP url";
+    return String();
+  }
+  if (!connectTarget(u.host, u.port)) return String();
+
+  String req = method + " " + u.path + " HTTP/1.1\r\n";
+  req += "Host: " + u.host + "\r\n";
+  req += "User-Agent: MicroVless/0.1\r\n";
+  req += "Accept: */*\r\n";
+  const bool withBodyHeaders = body.length() > 0 || method == "POST" ||
+                               method == "PUT" || method == "PATCH";
+  if (withBodyHeaders) {
+    req += "Content-Type: " + contentType + "\r\n";
+    req += "Content-Length: " + String(body.length()) + "\r\n";
+  }
+  req += "Connection: close\r\n\r\n";
+
+  if (tunnelWrite(reinterpret_cast<const uint8_t*>(req.c_str()), req.length()) != req.length() ||
+      (body.length() > 0 &&
+       tunnelWrite(reinterpret_cast<const uint8_t*>(body.c_str()), body.length()) != body.length())) {
+    _lastError = "HTTP request write failed";
+    return String();
+  }
+  return readAll(timeoutMs);
+}
+
+String VlessClient::httpPut(const String& url, const String& body,
+                            const String& contentType, uint32_t timeoutMs) {
+  return httpRequest("PUT", url, body, contentType, timeoutMs);
+}
+
+String VlessClient::httpPatch(const String& url, const String& body,
+                              const String& contentType, uint32_t timeoutMs) {
+  return httpRequest("PATCH", url, body, contentType, timeoutMs);
+}
+
+String VlessClient::httpDelete(const String& url, const String& body,
+                               const String& contentType, uint32_t timeoutMs) {
+  return httpRequest("DELETE", url, body, contentType, timeoutMs);
+}
+
 #ifdef MICROVLESS_ENABLE_TLS
 
 namespace {
@@ -1290,6 +1336,149 @@ String VlessClient::httpsPost(const String& url, const String& body,
 
   mbedtls_ssl_close_notify(&tunnel.ssl);
   return out;
+}
+
+String VlessClient::httpsRequest(const String& method, const String& url,
+                                 const String& body, const String& contentType,
+                                 uint32_t timeoutMs) {
+  UrlParts u = parseUrl(url, 443);
+  if (!u.valid) {
+    _lastError = "invalid HTTPS url";
+    return String();
+  }
+  if (!connectTarget(u.host, u.port)) return String();
+  _rhGot = 0;
+  _rhSkip = 0;
+  _rhDone = _useVision;  // visionRead съедает заголовок сам
+
+  TlsTunnel tunnel;
+  int ret = mbedtls_ctr_drbg_seed(&tunnel.drbg, mbedtls_entropy_func, &tunnel.entropy,
+                                  reinterpret_cast<const unsigned char*>("microvless"), 10);
+  if (ret != 0) {
+    _lastError = "DRBG seed failed: " + String(ret);
+    return String();
+  }
+  ret = mbedtls_ssl_config_defaults(&tunnel.conf, MBEDTLS_SSL_IS_CLIENT,
+                                    MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
+  if (ret != 0) {
+    _lastError = "SSL config failed: " + String(ret);
+    return String();
+  }
+
+  if (_caCert.length()) {
+    int crtRet = mbedtls_x509_crt_parse(
+        &tunnel.ca, reinterpret_cast<const unsigned char*>(_caCert.c_str()),
+        _caCert.length() + 1);
+    if (crtRet < 0) {
+      _lastError = "CA parse failed: " + String(crtRet);
+      return String();
+    }
+    mbedtls_ssl_conf_ca_chain(&tunnel.conf, &tunnel.ca, nullptr);
+    mbedtls_ssl_conf_authmode(&tunnel.conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+  } else {
+    mbedtls_ssl_conf_authmode(&tunnel.conf, MBEDTLS_SSL_VERIFY_NONE);
+  }
+  mbedtls_ssl_conf_rng(&tunnel.conf, mbedtls_ctr_drbg_random, &tunnel.drbg);
+  mbedtls_ssl_set_bio(&tunnel.ssl, this, &VlessClient::bioSend, &VlessClient::bioRecv, nullptr);
+
+  ret = mbedtls_ssl_setup(&tunnel.ssl, &tunnel.conf);
+  if (ret != 0) {
+    _lastError = "SSL setup failed: " + String(ret);
+    return String();
+  }
+  ret = mbedtls_ssl_set_hostname(&tunnel.ssl, u.host.c_str());
+  if (ret != 0) {
+    _lastError = "SSL SNI failed: " + String(ret);
+    return String();
+  }
+
+  _sslDeadline = millis() + timeoutMs;
+  ret = mbedtls_ssl_handshake(&tunnel.ssl);
+  if (ret != 0) {
+    if (ret == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) {
+      uint32_t flags = mbedtls_ssl_get_verify_result(&tunnel.ssl);
+      char msg[64];
+      snprintf(msg, sizeof(msg), "certificate verify failed (flags=0x%08lx)",
+               static_cast<unsigned long>(flags));
+      _lastError = msg;
+    } else {
+      _lastError = "TLS handshake failed: " + String(ret);
+    }
+    return String();
+  }
+
+  String req = method + " " + u.path + " HTTP/1.1\r\n";
+  req += "Host: " + u.host + "\r\n";
+  req += "User-Agent: MicroVless/0.1\r\n";
+  req += "Accept: */*\r\n";
+  const bool withBodyHeaders = body.length() > 0 || method == "POST" ||
+                               method == "PUT" || method == "PATCH";
+  if (withBodyHeaders) {
+    req += "Content-Type: " + contentType + "\r\n";
+    req += "Content-Length: " + String(body.length()) + "\r\n";
+  }
+  req += "Connection: close\r\n\r\n";
+
+  auto writeAll = [&](const uint8_t* data, size_t len) {
+    size_t sent = 0;
+    uint32_t started = millis();
+    while (sent < len) {
+      if (static_cast<uint32_t>(millis() - started) >= timeoutMs) return false;
+      int w = mbedtls_ssl_write(&tunnel.ssl, data + sent, len - sent);
+      if (w == MBEDTLS_ERR_SSL_WANT_WRITE || w == MBEDTLS_ERR_SSL_WANT_READ ||
+          w == MBEDTLS_ERR_SSL_TIMEOUT) {
+        delay(2);
+        continue;
+      }
+      if (w <= 0) return false;
+      sent += static_cast<size_t>(w);
+    }
+    return true;
+  };
+
+  if (!writeAll(reinterpret_cast<const uint8_t*>(req.c_str()), req.length()) ||
+      (body.length() > 0 &&
+       !writeAll(reinterpret_cast<const uint8_t*>(body.c_str()), body.length()))) {
+    _lastError = "TLS write failed";
+    return String();
+  }
+
+  String out;
+  uint8_t buf[1024];
+  uint32_t started = millis();
+  while (static_cast<uint32_t>(millis() - started) < timeoutMs) {
+    _sslDeadline = millis() + 1000;
+    int n = mbedtls_ssl_read(&tunnel.ssl, buf, sizeof(buf));
+    if (n > 0) {
+      out.concat(reinterpret_cast<const char*>(buf), static_cast<unsigned int>(n));
+      started = millis();
+      continue;
+    }
+    if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE ||
+        n == MBEDTLS_ERR_SSL_TIMEOUT) {
+      delay(2);
+      continue;
+    }
+    break;  // EOF или ошибка
+  }
+
+  mbedtls_ssl_close_notify(&tunnel.ssl);
+  return out;
+}
+
+String VlessClient::httpsPut(const String& url, const String& body,
+                             const String& contentType, uint32_t timeoutMs) {
+  return httpsRequest("PUT", url, body, contentType, timeoutMs);
+}
+
+String VlessClient::httpsPatch(const String& url, const String& body,
+                               const String& contentType, uint32_t timeoutMs) {
+  return httpsRequest("PATCH", url, body, contentType, timeoutMs);
+}
+
+String VlessClient::httpsDelete(const String& url, const String& body,
+                                const String& contentType, uint32_t timeoutMs) {
+  return httpsRequest("DELETE", url, body, contentType, timeoutMs);
 }
 
 #endif  // MICROVLESS_ENABLE_TLS

@@ -134,6 +134,9 @@ String r = vless.httpGet("http://example.com/");
 String s = vless.httpsGet("https://example.com/");
 String p = vless.httpPost("http://example.com/api", "a=1&b=2");
 String q = vless.httpsPost("https://example.com/api", "{\"k\":1}", "application/json");
+String u = vless.httpPut("http://example.com/api/1", "a=2");
+String d = vless.httpsDelete("https://example.com/api/1");
+String any = vless.httpsRequest("PATCH", "https://example.com/api/1", "{}", "application/json");
 vless.write(data, len);                // сырой туннельный поток
 int n = vless.read(buf, sizeof(buf));
 vless.end();

@@ -59,11 +59,38 @@ class VlessClient {
   String httpPost(const String& url, const String& body,
                   const String& contentType = "application/x-www-form-urlencoded",
                   uint32_t timeoutMs = 10000);
+  // Произвольный метод (GET/PUT/PATCH/DELETE/HEAD/...): тело и заголовки
+  // Content-Type/Content-Length добавляются, когда есть тело или метод
+  // POST/PUT/PATCH. Удобные обёртки под CRUD — ниже.
+  String httpRequest(const String& method, const String& url, const String& body = "",
+                     const String& contentType = "text/plain",
+                     uint32_t timeoutMs = 10000);
+  String httpPut(const String& url, const String& body,
+                 const String& contentType = "application/x-www-form-urlencoded",
+                 uint32_t timeoutMs = 10000);
+  String httpPatch(const String& url, const String& body,
+                   const String& contentType = "application/x-www-form-urlencoded",
+                   uint32_t timeoutMs = 10000);
+  String httpDelete(const String& url, const String& body = "",
+                    const String& contentType = "application/x-www-form-urlencoded",
+                    uint32_t timeoutMs = 10000);
 #ifdef MICROVLESS_ENABLE_TLS
   String httpsGet(const String& url, uint32_t timeoutMs = 15000);
   String httpsPost(const String& url, const String& body,
                    const String& contentType = "application/x-www-form-urlencoded",
                    uint32_t timeoutMs = 15000);
+  String httpsRequest(const String& method, const String& url, const String& body = "",
+                      const String& contentType = "text/plain",
+                      uint32_t timeoutMs = 15000);
+  String httpsPut(const String& url, const String& body,
+                  const String& contentType = "application/x-www-form-urlencoded",
+                  uint32_t timeoutMs = 15000);
+  String httpsPatch(const String& url, const String& body,
+                    const String& contentType = "application/x-www-form-urlencoded",
+                    uint32_t timeoutMs = 15000);
+  String httpsDelete(const String& url, const String& body = "",
+                     const String& contentType = "application/x-www-form-urlencoded",
+                     uint32_t timeoutMs = 15000);
 #endif
 
  private:
