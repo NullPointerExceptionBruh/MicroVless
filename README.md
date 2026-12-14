@@ -31,6 +31,12 @@ void setup() {
 > For `security=reality` links, call `VlessClient::syncTime()` after Wi-Fi
 > connects and before `begin()` (see [REALITY](#reality-securityreality)).
 
+> **AI-assisted development:** this library was developed with heavy AI
+> assistance (LLM pair-programming). The project direction, test
+> configurations, and hardware testing/debugging on a real ESP32-S3 were
+> done by the maintainer; the AI helped with the TLS 1.3/REALITY stack
+> implementation and debugging.
+
 ## Features
 
 - Parses `vless://UUID@host:port?security=...&type=...&path=...#name` links
